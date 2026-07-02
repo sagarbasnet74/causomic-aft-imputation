@@ -188,27 +188,75 @@ def topn_feature_selection(data: pd.DataFrame, n: int) -> pd.DataFrame:
     return result_data
 
 
-def imputation(data: pd.DataFrame) -> pd.DataFrame:
+def imputation(data: pd.DataFrame, use_aft: bool = True, maxiter: int = 90) -> pd.DataFrame:
     """
-    Impute missing intensity values using linear regression.
+    Impute missing intensity values using AFT model for MNAR data.
+    Falls back to linear regression if AFT fails or data is insufficient.
+    
+    For real proteomics data with fixed detection limits, AFT provides
+    statistically principled imputation of left-censored values.
+    """
+    # Skip if no missing values
+    if data["Intensity"].isna().mean() == 1:
+        return data
+    
+    if not use_aft:
+        # Use original linear regression imputation
+        return _imputation_linear(data)
+    
+    # Try AFT imputation
+    try:
+        # Compute censoring threshold per feature (like MSstats)
+        observed = data[data["Intensity"].notna()].copy()
+        if len(observed) == 0:
+            return _imputation_linear(data)
+        
+        min_by_feature = observed.groupby("Feature")["Intensity"].min().reset_index()
+        min_by_feature.rename(columns={"Intensity": "min_observed"}, inplace=True)
+        
+        data_aft = data.merge(min_by_feature, on="Feature", how="left")
+        global_min = observed["Intensity"].min()
+        data_aft["ABUNDANCE_cut"] = 0.99 * data_aft["min_observed"].fillna(global_min)
+        
+        # Prepare for AFT
+        data_aft["observed"] = data_aft["Intensity"].copy()
+        data_aft["censored"] = (~data_aft["Intensity"].isna()).astype(int)
+        data_aft.loc[data_aft["censored"] == 0, "observed"] = data_aft.loc[data_aft["censored"] == 0, "ABUNDANCE_cut"]
+        
+        # Fit AFT
+        fit = fit_aft_left_censored(
+            data_aft,
+            duration_col="observed",
+            event_col="censored",
+            covariate_cols=["Run", "Feature"],
+            maxiter=maxiter,
+        )
+        
+        if fit["success"] and not fit.get("fallback", False):
+            # Predict with conditional expectation
+            data_aft["predicted"] = predict_aft(
+                data_aft,
+                fit,
+                censor_col="censored",
+                censor_threshold_col="ABUNDANCE_cut",
+            )
+            
+            # Replace censored values
+            result = data.copy()
+            censored = data_aft["censored"] == 0
+            result.loc[censored, "Intensity"] = data_aft.loc[censored, "predicted"]
+            return result
+            
+    except Exception:
+        pass
+    
+    # Fallback to linear regression
+    return _imputation_linear(data)
 
-    This function imputes missing intensity values by fitting a linear model
-    with run and feature effects. It uses one-hot encoding for categorical
-    variables and predicts missing values based on the trained model.
 
-    Args:
-        data (pd.DataFrame): Input dataframe containing columns:
-            - Run: Run identifier
-            - Feature: Feature identifier
-            - Intensity: Intensity values (may contain NaN)
-
-    Returns:
-        pd.DataFrame: Dataframe with imputed intensity values
-
-    Note:
-        - Runs and features with all missing values are excluded from modeling
-        - Extreme predicted values (|value| > 40) are set back to NaN
-        - Uses sklearn LinearRegression with one-hot encoded run and feature effects
+def _imputation_linear(data: pd.DataFrame) -> pd.DataFrame:
+    """
+    Original linear regression imputation (fallback).
     """
     # Skip imputation if all values are missing
     if data["Intensity"].isna().mean() == 1:
@@ -235,7 +283,7 @@ def imputation(data: pd.DataFrame) -> pd.DataFrame:
 
     # Combine predictors with target variable
     model_data = pd.concat(
-        [run_dummies, feature_dummies, keep_data["Intensity"]], 
+        [run_dummies, feature_dummies, keep_data["Intensity"]],
         axis=1
     )
 
